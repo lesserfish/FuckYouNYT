@@ -1,6 +1,10 @@
 const ACROSS = 0;
 const DOWN = 1;
 
+// True when the main input is a finger (phones, tablets). mobile.css uses the
+// same query to decide when the on-screen keyboard is visible.
+const TOUCH_SCREEN = window.matchMedia('(pointer: coarse)');
+
 class CrosswordStore {
     constructor() {
         const page = window.location.pathname.split('/').pop();
@@ -57,6 +61,7 @@ class CrosswordStore {
     async initialize(){
         this.fillHTML()
         this.createCallbacks();
+        this.createTouchDock();
     }
 
     fillHTML() {
@@ -279,6 +284,8 @@ class CrosswordStore {
 
         this.clueCells = cells;
         this.direction = direction;
+
+        this.updateTouchClue();
     }
 
     handleRectClick(target){
@@ -434,7 +441,12 @@ class CrosswordStore {
         $(rect).addClass('xwd__cell--selected');
 
         // Highlight clues
-        const cellClue = cellInfo.clues[this.direction];
+        // Some cells belong to one word only. If there is no clue in the current
+        // direction, switch to the direction the cell does have.
+        const clues = this.data.body[0].clues;
+        const directionName = this.direction == DOWN ? 'Down' : 'Across';
+        const cellClue = cellInfo.clues.find(id => clues[id].direction === directionName) ?? cellInfo.clues[0];
+        this.direction = clues[cellClue].direction === 'Down' ? DOWN : ACROSS;
 
         $('ol.xwd__clue-list--list li').removeClass('xwd__clue--selected');
         $(`#clue-id-${cellClue}`).addClass('xwd__clue--selected');
@@ -449,6 +461,130 @@ class CrosswordStore {
             var clueCellID = clueCells[i];
             $(`#cell-id-${clueCellID}`).addClass('xwd__cell--highlighted');
         }
+
+        this.updateTouchClue();
+    }
+
+    // Clue bar and on-screen keyboard for touch screens. It is always built, and
+    // mobile.css shows it only when the pointer is a finger. Physical keyboards
+    // keep working through the keydown handler in createCallbacks().
+    createTouchDock(){
+        const key = (char, alt = '') =>
+            `<button type="button" class="touch-key" data-key="${char}" data-alt="${alt}"><span>${char}</span></button>`;
+        const row = (chars, alts = '') => [...chars].map((char, i) => key(char, alts[i])).join('');
+
+        const $dock = $(`
+            <div class="touch-dock">
+                <div class="touch-clue">
+                    <button type="button" class="touch-clue__arrow" data-step="-1" aria-label="Previous clue">&lsaquo;</button>
+                    <button type="button" class="touch-clue__text" aria-live="polite"></button>
+                    <button type="button" class="touch-clue__arrow" data-step="1" aria-label="Next clue">&rsaquo;</button>
+                </div>
+                <div class="touch-keyboard">
+                    <div class="touch-keyboard__row">${row('QWERTYUIOP', '1234567890')}</div>
+                    <div class="touch-keyboard__row">${row('ASDFGHJKL')}</div>
+                    <div class="touch-keyboard__row">
+                        <button type="button" class="touch-key touch-key--wide" data-action="numbers" aria-label="Numbers"><span>123</span></button>
+                        ${row('ZXCVBNM')}
+                        <button type="button" class="touch-key touch-key--wide" data-action="backspace" aria-label="Delete"><span><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5h11a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H9l-6-7z"/><path d="M12 9.5l5 5M17 9.5l-5 5"/></svg></span></button>
+                    </div>
+                </div>
+            </div>
+        `);
+        $('body').append($dock);
+
+        // Keep focus where it is, so that a tap never leaves a key focused.
+        $dock.on('mousedown', (event) => event.preventDefault());
+
+        // Type on pointerdown rather than click: when two thumbs overlap, browsers
+        // drop the second click and the letter would be lost.
+        $dock.on('pointerdown', '.touch-key', (event) => {
+            if (event.button === 0) {
+                this.pressTouchKey($(event.currentTarget));
+            }
+        });
+        // Screen readers send a click with no pointer press before it (detail 0).
+        $dock.on('click', '.touch-key', (event) => {
+            if (event.detail === 0) {
+                this.pressTouchKey($(event.currentTarget));
+            }
+        });
+
+        $dock.on('click', '.touch-clue__arrow', (event) => {
+            this.stepClue($(event.currentTarget).data('step'));
+        });
+        // Tapping the clue does the same as tapping the selected cell again.
+        $dock.on('click', '.touch-clue__text', () => {
+            if (this.currentCell > -1) {
+                this.handleRectClick($(`g[g_cell_id="${this.currentCell}"]`));
+            }
+        });
+
+        // On phones the clue lists sit below the board: go back up to it once a
+        // clue is picked.
+        $('.xwd__clue-list--list').on('click', 'li', () => {
+            if (TOUCH_SCREEN.matches) {
+                $('.xwd__board')[0].scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }
+        });
+
+        // An open reveal/check menu would cover the board on a small screen.
+        $('.xwd__menu--container').on('click', 'button', () => {
+            if (TOUCH_SCREEN.matches) {
+                $('.xwd__menu--container').css('visibility', 'hidden');
+            }
+        });
+
+        // Start on the first clue, so that the keyboard works right away.
+        if (TOUCH_SCREEN.matches) {
+            this.stepClue(1);
+        }
+    }
+
+    pressTouchKey($key){
+        $key.addClass('touch-key--pressed');
+        setTimeout(() => $key.removeClass('touch-key--pressed'), 120);
+
+        const action = $key.attr('data-action');
+        if (action === 'backspace') {
+            this.handleBackspace();
+        } else if (action === 'numbers') {
+            this.toggleTouchNumbers($key);
+        } else {
+            this.handleKeyDown({ key: $key.attr('data-key') });
+        }
+    }
+
+    // Swaps the top row between QWERTYUIOP and 1234567890.
+    toggleTouchNumbers($toggle){
+        $('.touch-key[data-alt!=""][data-alt]').each(function() {
+            const char = $(this).attr('data-alt');
+            $(this).attr({ 'data-alt': $(this).attr('data-key'), 'data-key': char });
+            $(this).find('span').text(char);
+        });
+        const showingNumbers = $toggle.text() === '123';
+        $toggle.attr('aria-label', showingNumbers ? 'Letters' : 'Numbers');
+        $toggle.find('span').text(showingNumbers ? 'ABC' : '123');
+    }
+
+    // Moves to the next (1) or previous (-1) clue, going through Across then Down.
+    stepClue(step){
+        const $clues = $('ol.xwd__clue-list--list li');
+        const current = $clues.index($('.xwd__clue--selected'));
+        const next = current === -1 ? 0 : (current + step + $clues.length) % $clues.length;
+        this.handleHintClick($clues.eq(next));
+    }
+
+    // Copies the selected clue into the clue bar.
+    updateTouchClue(){
+        const $clue = $('ol.xwd__clue-list--list li.xwd__clue--selected');
+        const label = $clue.find('.xwd__clue--label').text() + (this.direction == DOWN ? 'D' : 'A');
+        const text = $clue.find('.xwd__clue--text').text();
+
+        $('.touch-clue__text')
+            .empty()
+            .append($('<span class="touch-clue__label">').text(label), document.createTextNode(text))
+            .toggleClass('touch-clue__text--long', text.length > 70);
     }
     
     async goToRandomPuzzle(){
